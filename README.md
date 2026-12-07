@@ -4,9 +4,15 @@
 in Chrome or Edge on a computer. It does what `live-test/h2h_test.py` and the
 flash scripts did, with no other program.
 
-- Update: the page restarts a side as the RPI-RP2 drive (the 1200 baud reset),
-  asks the person to choose that drive, and writes the firmware to it. A blue
-  side that starts as red gets the firmware with a fixed blue role.
+- Update: the page restarts a side into update mode (the 1200 baud reset) and
+  writes the firmware straight into its flash over WebUSB, through the PICOBOOT
+  interface of the RP2040 boot ROM (`js/picoboot.js`). It reads every sector
+  back and restarts the side only when all of them match. The browser asks
+  once for the serial port of each side and once for "RP2 Boot"; after that an
+  update is one click. "Update both sides" updates every side that is behind.
+  If WebUSB is missing or the person refuses it, the page falls back to the
+  RPI-RP2 drive and asks the person to choose it. A blue side that starts as
+  red gets the firmware with a fixed blue role.
 - Test: 19 checks over Web MIDI with both USB ports on one computer: every
   message type, SysEx up to 10004 bytes, latency, 2000 notes at once, clock,
   both directions at once, and no echo.

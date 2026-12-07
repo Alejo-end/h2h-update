@@ -1,5 +1,6 @@
 import { USB_FILTERS, sleep, readInfo, parseInfo, restartForUpdate } from "./serial.js";
 import { ask } from "./board.js";
+import { BOOTSEL_FILTER, Picoboot, uf2Sectors } from "./picoboot.js";
 import { Diagram, h2h } from "./plate.js";
 import { RED, BLUE, findPorts, Inbox, runAll, panicCheck, midiInCheck, midiOutPlay } from "./tests.js";
 
@@ -14,6 +15,7 @@ const serialPorts = { red: null, blue: null };  // only needed to update
 let access = null;    // Web MIDI
 let release = null;   // the newest release from firmware/manifest.json
 let busy = false;     // an update, the test or a check runs
+let bootselWaiting = false;  // an RP2040 waits in update mode
 
 // The plate in the middle: the H2H site's drawing and its model of the lights
 const plate = new Diagram($("plate-host"), { mode: "panic" });
@@ -56,17 +58,22 @@ function render() {
     $(`${side}-state`).textContent = text;
     h2h.setPlugged(side, !!info);
     const b = $(`update-${side}`);
-    b.disabled = !info || !release || busy || !("serial" in navigator);
+    b.disabled = !(info || bootselWaiting) || !release || busy || !("serial" in navigator);
     b.textContent = info && isCurrent(info) ? `Install again on ${NAME[side]}` : `Update ${NAME[side]}`;
     b.classList.toggle("btn-ghost", !(info && release && !isCurrent(info)));
   }
+  const behind = SIDES.filter((s) => S[s] && release && !isCurrent(S[s]));
+  $("update-all").hidden = behind.length < 2;
+  $("update-all").disabled = busy || !("serial" in navigator);
   if (S.red?.trsType) h2h.setTrs(S.red.trsType);
   for (const id of ["run-tests", "check-panic", "check-in", "check-out"]) $(id).disabled = busy || !access;
   $("check-switch").disabled = busy || !S.red;
 
   if (busy) return;
   const mismatch = !!(S.red && S.blue && S.red.firmware !== S.blue.firmware);
-  $("connect-note").textContent = mismatch ? "The two sides run different firmware, so they blink orange when they start. Update both." : "";
+  $("connect-note").textContent = bootselWaiting && (!S.red || !S.blue)
+    ? "A side waits in update mode. Click the Update button of the side that is missing."
+    : mismatch ? "The two sides run different firmware, so they blink orange when they start. Update both." : "";
   if (mismatch && !warnedMismatch) {
     h2h.show("mismatch", "blue");
     h2h.show("mismatch", "red");
@@ -92,6 +99,7 @@ async function refresh() {
   if (!access || refreshing || busy) return;
   refreshing = true;
   try {
+    bootselWaiting = (await bootselDevices().catch(() => [])).length > 0;
     for (const side of SIDES) {
       const before = S[side];
       const now = await ask(access, side);
@@ -159,6 +167,7 @@ async function fetchFirmware(path) {
   return new Blob([buf]);
 }
 
+// The fallback: the person picks the RPI-RP2 drive and the page saves the file to it
 async function chooseDriveAndWrite(blob, side) {
   for (;;) {
     doing(`${cap(NAME[side])} is now a drive named RPI-RP2.`);
@@ -193,43 +202,122 @@ async function chooseDriveAndWrite(blob, side) {
   }
 }
 
-async function update(side) {
-  if (busy || !release) return;
-  // The serial port is only needed to restart the side into update mode
-  let port = serialPorts[side];
-  if (!port) {
+// The RP2040s in update mode that the page may use. Every RP2040 boot ROM has the
+// same USB serial number, so one permission covers every side of every board.
+async function bootselDevices() {
+  if (!navigator.usb) return [];
+  const all = await navigator.usb.getDevices();
+  return all.filter((d) => d.vendorId === BOOTSEL_FILTER.vendorId && d.productId === BOOTSEL_FILTER.productId);
+}
+
+// Waits for the side to show up in update mode. Asks for the WebUSB permission
+// once, with a button, because the browser shows its window only after a click.
+async function waitForBootsel(side) {
+  for (let asked = false; ;) {
+    for (const end = performance.now() + 6000; performance.now() < end;) {
+      if (stopFlow) throw new Stop();
+      const devs = await bootselDevices();
+      if (devs.length > 1) throw new Error("More than one RP2040 is in update mode. Unplug all but this side of H2H and click Update again.");
+      if (devs.length === 1) return devs[0];
+      await sleep(300);
+    }
+    if (asked) return null;
+    asked = true;
+    await flow(`${cap(NAME[side])} is in update mode. The first time, the browser asks to let this page write to it: choose "RP2 Boot" and click Connect.`,
+      "Allow the update");
+    if (stopFlow) throw new Stop();
     try {
-      port = await navigator.serial.requestPort({ filters: USB_FILTERS });
-    } catch {
-      return; // the list was closed
+      return await navigator.usb.requestDevice({ filters: [BOOTSEL_FILTER] });
+    } catch (e) {
+      log("usb permission:", e.message);
     }
   }
+}
+
+async function usbWrite(device, buf, side) {
+  const sectors = uf2Sectors(buf);
+  const p = new Picoboot(device);
+  await p.open();
+  try {
+    await p.flash(sectors, (done, total) => {
+      const pct = Math.round((100 * done) / total);
+      flow(`Writing the firmware to ${NAME[side]}: ${pct}%.`);
+      doing(`Writing the firmware to ${NAME[side]}, ${pct}%.`);
+    });
+  } finally {
+    await p.close();
+  }
+}
+
+// The serial port of one side, from the ports this page may already use. Only
+// a side seen for the first time needs the browser's port window.
+async function serialPortOf(side) {
+  if (serialPorts[side]) return serialPorts[side];
+  for (const port of await navigator.serial.getPorts()) {
+    if (Object.values(serialPorts).includes(port)) continue;
+    const info = parseInfo(await readInfo(port).catch(() => ""));
+    if (info) serialPorts[info.role] = port;
+    if (info?.role === side) return port;
+  }
+  return null;
+}
+
+async function update(side) {
+  if (busy || !release) return;
   busy = true;
   stopFlow = false;
   render();
   try {
-    flow(`Asking ${NAME[side]} over its serial port.`);
-    let sInfo;
-    try {
-      sInfo = parseInfo(await readInfo(port));
-    } catch {
-      throw new Error("That port is in use by another program, for example the Arduino serial monitor. Close it and try again.");
+    let device = null;
+    let force = side === "blue" && S.blue?.forced === "blue";
+    const waiting = await bootselDevices();
+    if (waiting.length === 1 && !S[side]) {
+      // a side that is already in update mode, for example after a stopped update
+      device = waiting[0];
+      log(`${side}: already in update mode`);
+    } else {
+      flow(`Asking ${NAME[side]} over its serial port.`);
+      let port = await serialPortOf(side);
+      if (!port) {
+        await flow(`The first time, the browser asks which serial port is ${NAME[side]}. Choose the H2H port and click Connect.`, "Choose the port");
+        if (stopFlow) throw new Stop();
+        try {
+          port = await navigator.serial.requestPort({ filters: USB_FILTERS });
+        } catch {
+          throw new Stop();
+        }
+      }
+      let sInfo;
+      try {
+        sInfo = parseInfo(await readInfo(port));
+      } catch {
+        throw new Error("That port is in use by another program, for example the Arduino serial monitor. Close it and try again.");
+      }
+      if (!sInfo) throw new Error("That port did not answer like a side of H2H.");
+      serialPorts[sInfo.role] = port;
+      if (sInfo.role !== side) throw new Error(`That port is ${NAME[sInfo.role]}. Click again and pick H2H ${cap(side)}.`);
+      force = side === "blue" && (sInfo.forced === "blue" || S.blue?.forced === "blue");
+
+      flow(`Restarting ${NAME[side]} for the update.`);
+      doing(`${cap(NAME[side])} restarts for the update.`);
+      await restartForUpdate(port).catch((e) => log("restart:", e.message));
+      serialPorts[side] = null;   // the port goes away with the restart
+      S[side] = null;
+      h2h.setPlugged(side, false);
     }
-    if (!sInfo) throw new Error("That port did not answer like a side of H2H.");
-    serialPorts[sInfo.role] = port;
-    if (sInfo.role !== side) throw new Error(`That port is ${NAME[sInfo.role]}. Click again and pick H2H ${cap(side)}.`);
-    const force = side === "blue" && (sInfo.forced === "blue" || S.blue?.forced === "blue");
+
     const path = force ? release.files.force_blue : release.files.normal;
     log(`update ${side} with ${path}`);
     const blob = await fetchFirmware(path);
 
-    flow(`Restarting ${NAME[side]} for the update.`);
-    doing(`${cap(NAME[side])} restarts for the update.`);
-    await restartForUpdate(port).catch((e) => log("restart:", e.message));
-    S[side] = null;
-    h2h.setPlugged(side, false);
-    await sleep(1500);
-    await chooseDriveAndWrite(blob, side);
+    if (!device && navigator.usb) device = await waitForBootsel(side);
+    if (device) {
+      await usbWrite(device, await blob.arrayBuffer(), side);
+    } else {
+      log("usb: no RP2 Boot device, falling back to the drive");
+      await sleep(1000);
+      await chooseDriveAndWrite(blob, side);
+    }
 
     flow(`Waiting for ${NAME[side]} to start with the new firmware.`);
     doing(`Waiting for ${NAME[side]}.`);
@@ -244,20 +332,30 @@ async function update(side) {
     if (info) h2h.show("handshake", side);
     if (!info) {
       flowEnd(`${cap(NAME[side])} did not come back as ${NAME[side]}. If the page now sees two red sides, this blue side needs the firmware with a fixed blue role: see "Update without this page" below.`);
-    } else {
-      flowEnd(isCurrent(info) ? `Done. ${cap(NAME[side])} runs firmware ${info.firmware}.`
-        : `${cap(NAME[side])} started, but it reports ${fwText(info)}. Try again.`);
+      return false;
     }
+    const ok = isCurrent(info);
+    flowEnd(ok ? `Done. ${cap(NAME[side])} runs firmware ${info.firmware}.`
+      : `${cap(NAME[side])} started, but it reports ${fwText(info)}. Try again.`);
+    return ok;
   } catch (e) {
-    if (e instanceof Stop) flowEnd("Stopped. If a side is still an RPI-RP2 drive, unplug it and plug it in again.");
+    if (e instanceof Stop) flowEnd("Stopped. If a side is still in update mode, click its Update button again, or unplug it and plug it in again.");
     else {
       log("update:", e.message);
-      flowEnd(e.message);
+      flowEnd(`${e.message} The side stays in update mode until it has the whole firmware: click its Update button again.`);
     }
+    return false;
   } finally {
     busy = false;
     render();
     refresh();
+  }
+}
+
+// Updates every side that is not on the newest firmware, one after the other
+async function updateAll() {
+  for (const side of SIDES) {
+    if (S[side] && !isCurrent(S[side]) && !(await update(side))) return;
   }
 }
 
@@ -447,6 +545,7 @@ async function loadManifest() {
 // --- Start ---
 async function start() {
   for (const side of SIDES) $(`update-${side}`).onclick = () => update(side);
+  $("update-all").onclick = updateAll;
   $("flow-button").onclick = () => flowResolve?.();
   $("flow-cancel").onclick = () => {
     if (busy) {
